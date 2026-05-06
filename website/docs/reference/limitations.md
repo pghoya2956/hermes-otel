@@ -69,9 +69,13 @@ The plugin deliberately does not put user IDs, session IDs, tool arg values, or 
 
 If you need high-cardinality breakdowns, use traces (where every attribute is fine), not metrics.
 
-## No cost accounting
+## Limited cost accounting
 
-The plugin emits token counts; it doesn't convert them to dollars. Cost is model-and-tier specific (prompt tokens vs. completion tokens, cached vs. uncached, provider pricing tiers), and baking a price table into a plugin that has to track every new model release is a losing battle.
+The plugin emits token counts and records cost when Hermes or the provider
+payload already supplies pricing information. It does not bundle a model
+price table. Cost is model-and-tier specific (prompt tokens vs. completion
+tokens, cached vs. uncached, provider pricing tiers), and baking a price table
+into a plugin that has to track every new model release is a losing battle.
 
 Phoenix and Langfuse both do cost accounting server-side from the token counts. SigNoz can too with a derived metric. For plain Jaeger/Tempo, build the conversion in a dashboard query.
 

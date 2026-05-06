@@ -636,6 +636,83 @@ class TestOnPostApiRequest:
         assert "token_usage" in metric_names
         assert "model_usage" in metric_names
 
+    def test_direct_cost_payload_records_attr_and_metric(self, mock_tracer):
+        usage = {"prompt_tokens": 100, "output_tokens": 50, "total_tokens": 150, "cost": "0.123"}
+        self._call_post_api(mock_tracer, usage=usage)
+
+        attrs = mock_tracer.end_span.call_args[1]["attributes"]
+        assert attrs["gen_ai.usage.cost.total"] == 0.123
+        assert attrs["gen_ai.usage.cost.status"] == "actual"
+        assert attrs["gen_ai.usage.cost.source"] == "provider_generation_api"
+
+        cost_calls = [
+            c for c in mock_tracer.record_metric.call_args_list if c[0][0] == "cost_usage"
+        ]
+        assert len(cost_calls) == 1
+        assert cost_calls[0][0][1] == 0.123
+
+    def test_native_pricing_fallback_records_cost_components(self, mock_tracer, monkeypatch):
+        import hermes_otel.hooks as hooks
+
+        class FakeUsage:
+            def __init__(
+                self,
+                input_tokens=0,
+                output_tokens=0,
+                cache_read_tokens=0,
+                cache_write_tokens=0,
+                **_kwargs,
+            ):
+                self.input_tokens = input_tokens
+                self.output_tokens = output_tokens
+                self.cache_read_tokens = cache_read_tokens
+                self.cache_write_tokens = cache_write_tokens
+
+        class FakeCostResult:
+            status = "estimated"
+            source = "official_docs_snapshot"
+            pricing_version = "test-pricing"
+
+            def __init__(self, amount):
+                self.amount_usd = amount
+
+        def fake_estimate(_model, usage, **_kwargs):
+            amount = (
+                usage.input_tokens * 0.001
+                + usage.output_tokens * 0.002
+                + usage.cache_read_tokens * 0.0001
+                + usage.cache_write_tokens * 0.0003
+            )
+            return FakeCostResult(amount)
+
+        monkeypatch.setattr(hooks, "_PricingCanonicalUsage", FakeUsage)
+        monkeypatch.setattr(hooks, "_estimate_usage_cost", fake_estimate)
+
+        usage = {
+            "prompt_tokens": 130,
+            "output_tokens": 50,
+            "total_tokens": 180,
+            "cache_read_tokens": 20,
+            "cache_write_tokens": 10,
+        }
+        self._call_post_api(mock_tracer, usage=usage)
+
+        attrs = mock_tracer.end_span.call_args[1]["attributes"]
+        assert attrs["gen_ai.usage.cost.input"] == 0.1
+        assert attrs["gen_ai.usage.cost.output"] == 0.1
+        assert attrs["gen_ai.usage.cost.cache_read"] == 0.002
+        assert attrs["gen_ai.usage.cost.cache_write"] == pytest.approx(0.003)
+        assert attrs["gen_ai.usage.cost.total"] == pytest.approx(0.205)
+        assert attrs["gen_ai.usage.cost.status"] == "estimated"
+        assert attrs["gen_ai.usage.cost.source"] == "official_docs_snapshot"
+        assert attrs["gen_ai.usage.cost.pricing_version"] == "test-pricing"
+
+        cost_calls = [
+            c for c in mock_tracer.record_metric.call_args_list if c[0][0] == "cost_usage"
+        ]
+        assert len(cost_calls) == 1
+        assert cost_calls[0][0][1] == pytest.approx(0.205)
+
     def test_noop_when_disabled(self, disabled_tracer):
         on_post_api_request(
             task_id="t1",
