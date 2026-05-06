@@ -15,6 +15,13 @@ import json
 import time
 from typing import Any, Dict, List, Optional, TypedDict
 
+try:  # Hermes Agent >= cost-pricing introduction.
+    from agent.usage_pricing import CanonicalUsage as _PricingCanonicalUsage
+    from agent.usage_pricing import estimate_usage_cost as _estimate_usage_cost
+except Exception:  # pragma: no cover - host-app optional dependency
+    _PricingCanonicalUsage = None
+    _estimate_usage_cost = None
+
 from .debug_utils import debug_log
 from .helpers import (
     clip_preview,
@@ -186,6 +193,144 @@ def _record_usage_metrics(tracer, totals: Dict[str, int], base_attrs: Dict[str, 
         v = totals.get(key, 0)
         if v:
             tracer.record_metric("token_usage", v, {**base_attrs, "token_type": label})
+
+
+def _to_float(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _cost_amount(result: Any) -> Optional[float]:
+    amount = getattr(result, "amount_usd", None)
+    status = getattr(result, "status", "")
+    if amount is None or status == "unknown":
+        return None
+    try:
+        return float(amount)
+    except (TypeError, ValueError):
+        return None
+
+
+def _estimate_usage_cost_components(
+    model: str,
+    provider: str,
+    base_url: str,
+    totals: Dict[str, int],
+) -> Dict[str, Any]:
+    """Estimate USD cost from Hermes' native pricing table when available."""
+    if _PricingCanonicalUsage is None or _estimate_usage_cost is None:
+        return {}
+
+    cache_read = totals.get("cache_read_tokens", 0)
+    cache_write = totals.get("cache_write_tokens", 0)
+    input_tokens = max(0, totals.get("prompt_tokens", 0) - cache_read - cache_write)
+    output_tokens = totals.get("completion_tokens", 0)
+
+    def estimate(**usage_kwargs: int) -> Any:
+        return _estimate_usage_cost(
+            model,
+            _PricingCanonicalUsage(**usage_kwargs),
+            provider=provider,
+            base_url=base_url,
+        )
+
+    total_result = estimate(
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cache_read_tokens=cache_read,
+        cache_write_tokens=cache_write,
+    )
+    total = _cost_amount(total_result)
+    if total is None:
+        return {}
+
+    attrs: Dict[str, Any] = {
+        "gen_ai.usage.cost.total": total,
+        "gen_ai.usage.cost.status": getattr(total_result, "status", "estimated"),
+        "gen_ai.usage.cost.source": getattr(total_result, "source", "none"),
+    }
+    pricing_version = getattr(total_result, "pricing_version", None)
+    if pricing_version:
+        attrs["gen_ai.usage.cost.pricing_version"] = pricing_version
+
+    for attr_name, usage_kwargs in (
+        ("gen_ai.usage.cost.input", {"input_tokens": input_tokens}),
+        ("gen_ai.usage.cost.output", {"output_tokens": output_tokens}),
+        ("gen_ai.usage.cost.cache_read", {"cache_read_tokens": cache_read}),
+        ("gen_ai.usage.cost.cache_write", {"cache_write_tokens": cache_write}),
+    ):
+        amount = _cost_amount(estimate(**usage_kwargs))
+        if amount is not None and amount != 0:
+            attrs[attr_name] = amount
+    return attrs
+
+
+def _estimate_builtin_cost_components(
+    model: str,
+    provider: str,
+    totals: Dict[str, int],
+) -> Dict[str, Any]:
+    """Fallback pricing for host routes Hermes does not yet classify."""
+    model_name = (model or "").strip().lower().split("/")[-1]
+    provider_name = (provider or "").strip().lower()
+    if model_name != "kimi-k2.6" or provider_name not in {"kimi", "kimi-coding", "moonshot"}:
+        return {}
+
+    # Source: https://www.kimi.com/resources/kimi-k2-6-pricing
+    # 2026-04-22: cache-hit input $0.16/M, cache-miss input $0.95/M, output $4.00/M.
+    cache_read = totals.get("cache_read_tokens", 0)
+    cache_write = totals.get("cache_write_tokens", 0)
+    input_tokens = max(0, totals.get("prompt_tokens", 0) - cache_read - cache_write)
+    output_tokens = totals.get("completion_tokens", 0)
+    input_cost = input_tokens * 0.95 / 1_000_000
+    output_cost = output_tokens * 4.00 / 1_000_000
+    cache_read_cost = cache_read * 0.16 / 1_000_000
+    cache_write_cost = cache_write * 0.95 / 1_000_000
+    total = input_cost + output_cost + cache_read_cost + cache_write_cost
+    if total == 0:
+        return {}
+
+    attrs: Dict[str, Any] = {
+        "gen_ai.usage.cost.total": total,
+        "gen_ai.usage.cost.status": "estimated",
+        "gen_ai.usage.cost.source": "official_docs_snapshot",
+        "gen_ai.usage.cost.pricing_version": "kimi-k2.6-pricing-2026-04-22",
+    }
+    for attr_name, amount in (
+        ("gen_ai.usage.cost.input", input_cost),
+        ("gen_ai.usage.cost.output", output_cost),
+        ("gen_ai.usage.cost.cache_read", cache_read_cost),
+        ("gen_ai.usage.cost.cache_write", cache_write_cost),
+    ):
+        if amount:
+            attrs[attr_name] = amount
+    return attrs
+
+
+def _usage_cost_attributes(
+    usage: dict,
+    totals: Dict[str, int],
+    *,
+    model: str,
+    provider: str,
+    base_url: str,
+) -> Dict[str, Any]:
+    """Return cost attributes from direct hook payload or native pricing fallback."""
+    direct_cost = _to_float(usage.get("cost"))
+    if direct_cost is not None:
+        return {
+            "gen_ai.usage.cost.total": direct_cost,
+            "gen_ai.usage.cost.status": "actual",
+            "gen_ai.usage.cost.source": "provider_generation_api",
+        }
+    attrs = _estimate_usage_cost_components(model, provider, base_url, totals)
+    if attrs:
+        return attrs
+    return _estimate_builtin_cost_components(model, provider, totals)
 
 
 def _detect_session_kind(platform: str, kwargs: dict) -> str:
@@ -816,12 +961,17 @@ def on_post_api_request(
             metric_attrs["session_id"] = session_id
         _record_usage_metrics(tracer, totals, metric_attrs)
 
-        cost = usage.get("cost")
-        if cost:
-            try:
-                tracer.record_metric("cost_usage", float(cost), metric_attrs)
-            except (ValueError, TypeError):
-                pass
+        cost_attrs = _usage_cost_attributes(
+            usage,
+            totals,
+            model=model,
+            provider=provider,
+            base_url=base_url,
+        )
+        attributes.update(cost_attrs)
+        total_cost = _to_float(cost_attrs.get("gen_ai.usage.cost.total"))
+        if total_cost is not None and total_cost > 0:
+            tracer.record_metric("cost_usage", total_cost, metric_attrs)
 
         tracer.record_metric("model_usage", 1, {"model": model, "provider": provider})
 
